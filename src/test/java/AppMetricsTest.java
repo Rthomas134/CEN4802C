@@ -62,4 +62,19 @@ class AppMetricsTest {
             assertTrue(json.contains("\"" + field + "\":"), "missing " + field + " in " + json);
         }
     }
+
+    @Test
+    void toJson_reportsVersionAndServingInstance() {
+        String json = new AppMetrics().toJson(new TaskStore());
+
+        assertTrue(json.contains("\"version\":\"" + AppMetrics.VERSION + "\""), json);
+        assertTrue(json.contains("\"served_by\":"), json);
+    }
+
+    @Test
+    void toJson_withUpFalse_reportsDown() {
+        String json = new AppMetrics().toJson(new TaskStore(), false);
+
+        assertTrue(json.contains("\"status\":\"DOWN\""), json);
+    }
 }

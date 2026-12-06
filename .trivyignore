@@ -1,0 +1,3 @@
+# Vulnerabilities accepted by the CI security gate (Trivy).
+# Add one CVE id per line, each with a comment explaining why it is accepted
+# and when it should be revisited. Empty = nothing is accepted.

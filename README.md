@@ -348,3 +348,63 @@ On macOS/Linux set `docker_host = "unix:///var/run/docker.sock"` in
 `terraform.tfvars`. State (`*.tfstate`) and `.terraform/` are git-ignored;
 `.terraform.lock.hcl` is committed. `.dockerignore` keeps the build context
 to just the jar.
+
+
+## Final Project: integrated DevOps workflow
+
+How the pieces from the semester fit together, from a commit to a running,
+observable, recoverable deployment:
+
+```
+git push / pull request
+  -> GitHub Actions CI
+       build-and-test     Maven compile + 48 JUnit tests -> jar
+       performance-test   start the jar, scripts/load-test.sh (8 workers, 30 s),
+                          scripts/perf-gate.sh reads /health: 0 server errors,
+                          avg request < 50 ms, else the pipeline fails
+       containerize       (main only) docker build with APP_VERSION=<short sha>
+                          -> Trivy scan (all findings to Security tab;
+                          fixable CRITICAL fails the build) -> push
+                          ghcr.io/rthomas134/task-tracker:<sha> and :latest
+  -> Kubernetes (Docker Desktop)
+       ./scripts/deploy.sh <sha>     rolling update, gated by readiness probes
+       ./scripts/watch-rollout.sh    which version/pod answers each request
+       kubectl rollout undo          rollback
+       kubectl scale                 scaling / load balancing
+  -> Operate: logs (kubectl logs, JUL), monitoring (/health, kubectl top,
+     docker stats), profiling (VisualVM/JFR), local environment as code
+     (infra/, Terraform)
+```
+
+### Advanced enhancements
+
+| Enhancement | Where |
+|---|---|
+| Automated performance testing in CI (performance gate) | `.github/workflows/ci.yml` job `performance-test`, `scripts/perf-gate.sh` |
+| Security scanning in the pipeline (Trivy image scan, SARIF to Security tab, CRITICAL gate) | `ci.yml` job `containerize`, `.trivyignore` |
+| Container hardening: runs as non-root uid 10001, enforced by `runAsNonRoot` | `Dockerfile`, `deployment.yaml` |
+| Rolling deployments with zero downtime (maxUnavailable 0, readiness on /health) | `deployment.yaml`, `scripts/deploy.sh` |
+| Rollback procedure | `kubectl rollout undo deployment/task-tracker`, `kubectl rollout history` |
+| Kubernetes scaling and load balancing (3 replicas, NodePort Service) | `deployment.yaml`, `service.yaml` |
+| Resilience testing via fault injection (`HEALTH_FAIL=true` makes /health return 503) | `TaskTrackerServer.java` |
+| Release traceability: commit SHA baked into the image, shown in the footer and `/health` (`version`, `served_by`) | `Dockerfile` (`APP_VERSION`), `AppMetrics.java` |
+
+### Kubernetes walkthrough
+
+Requires Docker Desktop with Kubernetes enabled.
+
+```bash
+kubectl apply -f deployment.yaml -f service.yaml
+kubectl rollout status deployment/task-tracker
+./scripts/watch-rollout.sh 300            # second terminal: http://localhost:30080
+./scripts/deploy.sh <short-sha>           # tag from the CI run Summary
+kubectl rollout history deployment/task-tracker
+
+# Simulated bad release: new pods never become ready, old pods keep serving
+kubectl set env deployment/task-tracker HEALTH_FAIL=true
+kubectl get pods -l app=task-tracker      # new pod 0/1 Ready
+kubectl rollout undo deployment/task-tracker
+
+kubectl scale deployment/task-tracker --replicas=5
+kubectl delete -f deployment.yaml -f service.yaml
+```

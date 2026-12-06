@@ -27,6 +27,19 @@ public class AppMetrics {
     private static final double MIB = 1024.0 * 1024.0;
 
     private final long startMillis = System.currentTimeMillis();
+
+    /**
+     * Release identifier baked into the image at build time (Dockerfile
+     * ARG APP_VERSION, set by CI to the short commit SHA). "dev" when the
+     * app is run locally from the jar.
+     */
+    public static final String VERSION = envOr("APP_VERSION", "dev");
+
+    /**
+     * Which instance answered: the pod name in Kubernetes, the container
+     * id in Docker (both set HOSTNAME), or the machine name locally.
+     */
+    public static final String INSTANCE = envOr("HOSTNAME", localHostName());
     private final LongAdder requests = new LongAdder();
     private final LongAdder clientErrors = new LongAdder();   // 4xx
     private final LongAdder serverErrors = new LongAdder();   // 5xx
@@ -72,6 +85,14 @@ public class AppMetrics {
      * field names: _mib = mebibytes, _ms = milliseconds, _s = seconds.
      */
     public String toJson(TaskStore store) {
+        return toJson(store, true);
+    }
+
+    /**
+     * @param up false reports "status":"DOWN" (used by the HEALTH_FAIL
+     *           fault-injection switch so readiness probes fail)
+     */
+    public String toJson(TaskStore store, boolean up) {
         MemoryUsage heap = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
         MemoryUsage nonHeap = ManagementFactory.getMemoryMXBean().getNonHeapMemoryUsage();
         ThreadMXBean threads = ManagementFactory.getThreadMXBean();
@@ -84,7 +105,9 @@ public class AppMetrics {
         double processCpu = processCpuLoad();
 
         StringBuilder json = new StringBuilder("{");
-        field(json, "status", "UP");
+        field(json, "status", up ? "UP" : "DOWN");
+        field(json, "version", VERSION);
+        field(json, "served_by", INSTANCE);
         field(json, "uptime_s", (System.currentTimeMillis() - startMillis) / 1000);
         json.append("\"tasks\":{");
         field(json, "total", store.getAllTasks().size());
@@ -118,6 +141,19 @@ public class AppMetrics {
             return ((com.sun.management.OperatingSystemMXBean) os).getProcessCpuLoad();
         }
         return -1;
+    }
+
+    private static String envOr(String name, String fallback) {
+        String v = System.getenv(name);
+        return v == null || v.isBlank() ? fallback : v.trim();
+    }
+
+    private static String localHostName() {
+        try {
+            return java.net.InetAddress.getLocalHost().getHostName();
+        } catch (java.io.IOException e) {
+            return "unknown";
+        }
     }
 
     private static double round(double v) {
