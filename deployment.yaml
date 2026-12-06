@@ -1,11 +1,35 @@
+# Task Tracker on Kubernetes (Docker Desktop).
+#
+# Final Project enhancements:
+#   - 3 replicas behind the NodePort Service (load balancing; scale with
+#     `kubectl scale deployment/task-tracker --replicas=N`)
+#   - RollingUpdate with maxUnavailable 0 / maxSurge 1: a new version
+#     replaces pods one at a time, and an old pod is only removed after a
+#     new one passes its readiness probe -> no downtime, and a bad release
+#     stalls instead of taking the app down
+#   - readiness probe on GET /health (Assignment 8) gates traffic;
+#     liveness uses a TCP check so a failing /health makes a pod "not
+#     ready" (no traffic) rather than restarting it in a loop
+#   - revision history kept for `kubectl rollout undo` (rollback)
+#
+# Deploy a CI-built image:  ./scripts/deploy.sh <short-sha>
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: task-tracker
   labels:
     app: task-tracker
+  annotations:
+    kubernetes.io/change-cause: "initial deploy of :latest"
 spec:
-  replicas: 2
+  replicas: 3
+  revisionHistoryLimit: 10
+  minReadySeconds: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app: task-tracker
@@ -14,13 +38,13 @@ spec:
       labels:
         app: task-tracker
     spec:
+      securityContext:
+        runAsNonRoot: true     # the image runs as uid 10001 (see Dockerfile)
       containers:
         - name: task-tracker
           image: ghcr.io/rthomas134/task-tracker:latest
           ports:
             - containerPort: 8080
-          # Resource requests/limits give `kubectl top` and the scheduler a
-          # reference point (e.g. 120Mi used of a 256Mi limit).
           resources:
             requests:
               cpu: "100m"
@@ -28,23 +52,20 @@ spec:
             limits:
               cpu: "1"
               memory: "256Mi"
-          # Kubernetes polls /health: a pod only receives traffic when ready
-          # and is restarted if it stops responding.
           readinessProbe:
             httpGet:
               path: /health
               port: 8080
-            initialDelaySeconds: 5
-            periodSeconds: 10
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            failureThreshold: 2
           livenessProbe:
-            httpGet:
-              path: /health
+            tcpSocket:
               port: 8080
             initialDelaySeconds: 15
             periodSeconds: 20
           env:
-            # Minimum log level for the app (SEVERE, WARNING, INFO, FINE).
-            # Change it here and `kubectl apply -f deployment.yaml` to roll out
-            # pods with more or less logging; view with `kubectl logs`.
+            # WARNING instead of INFO: profiling (Assignment 9) showed INFO
+            # request logging took about two-thirds of request time.
             - name: LOG_LEVEL
-              value: "INFO"
+              value: "WARNING"

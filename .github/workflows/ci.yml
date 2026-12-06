@@ -1,7 +1,18 @@
 name: CI
 
+# Pipeline (Final Project):
+#
+#   build-and-test --> performance-test --+
+#                                         +--> containerize: build image -> security scan -> push to GHCR
+#   (compile, 48 unit tests, jar)         |    (only on pushes to main, only if every earlier stage passed)
+#                                         |
+#   performance-test starts the jar, runs the Assignment 8 load test against it,
+#   and fails the pipeline if /health reports server errors or slow requests.
+#   containerize scans the image with Trivy and refuses to publish it if it
+#   contains fixable CRITICAL vulnerabilities.
+#
 # Runs on every push and pull request against main, and can also be triggered
-# manually from the Actions tab (useful for the "successful CI run" screenshots).
+# manually from the Actions tab.
 on:
   push:
     branches: [ "main" ]
@@ -52,34 +63,122 @@ jobs:
           path: target/*.jar
           if-no-files-found: error
 
-  containerize:
-    # This job only starts if build-and-test succeeds -- if the build or any
-    # unit test fails, this job is skipped entirely, so a broken build never
-    # produces a container image. This enforces the required pipeline shape:
-    # Source -> Build -> Unit Tests -> Package -> Container Image.
+  performance-test:
+    # Automated performance gate: the jar that passed the unit tests is
+    # started on the runner and put under the same concurrent workload used
+    # for monitoring (Assignment 8). The app's own /health metrics decide
+    # whether the build is fast and error-free enough to continue.
     needs: build-and-test
     runs-on: ubuntu-latest
-    # Only publish an image for real pushes to main, not for every PR check
-    # run (like the controlled-failure demo PR).
-    if: github.event_name == 'push'
-    permissions:
-      contents: read
-      packages: write
 
     steps:
-      # Need the Dockerfile from the repo (this is a separate, fresh runner
-      # from build-and-test, so nothing from that job's filesystem carries
-      # over except what we explicitly pass via artifacts).
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Pull down the exact jar that build-and-test already built and
-      # tested -- this job does not rebuild or retest anything.
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - name: Download JAR artifact from build-and-test
         uses: actions/download-artifact@v4
         with:
           name: task-tracker-jar
           path: target
+
+      - name: Start the application
+        run: |
+          nohup java -jar target/task-tracker-1.0.jar > app-console.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:8080/health > /dev/null && echo "App is up" && exit 0
+            sleep 1
+          done
+          echo "App did not start"; cat app-console.log; exit 1
+
+      - name: Run load test (8 workers, 30 s)
+        run: bash scripts/load-test.sh 8 30 | tee load-test.txt
+
+      - name: Performance gate
+        run: bash scripts/perf-gate.sh load-test.txt
+        env:
+          MAX_AVG_MS: "50"
+          MIN_REQUESTS: "200"
+
+      # Keep the evidence: application log (Assignment 7), final /health
+      # snapshot (Assignment 8) and the load-test summary.
+      - name: Upload performance-test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-test-results
+          path: |
+            load-test.txt
+            health.json
+            app-console.log
+            logs/task-tracker.0.log
+          if-no-files-found: warn
+
+  containerize:
+    # Runs only for pushes to main (not pull requests) and only after the
+    # build, unit tests AND performance gate have passed. A broken, slow or
+    # vulnerable build never produces a published image.
+    needs: [build-and-test, performance-test]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      packages: write
+      security-events: write   # upload Trivy results to the Security tab
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download JAR artifact from build-and-test
+        uses: actions/download-artifact@v4
+        with:
+          name: task-tracker-jar
+          path: target
+
+      - name: Compute image tags
+        run: |
+          echo "SHORT_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/rthomas134/task-tracker" >> "$GITHUB_ENV"
+
+      # The commit SHA is baked into the image as APP_VERSION, so the page
+      # footer and /health show exactly which build each pod is running.
+      - name: Build image
+        run: docker build --build-arg APP_VERSION=$SHORT_SHA -t $IMAGE:$SHORT_SHA -t $IMAGE:latest .
+
+      # Security scanning, report: every finding goes to the repository's
+      # Security -> Code scanning tab (SARIF), without failing the build.
+      - name: Trivy scan (report to Security tab)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ env.SHORT_SHA }}
+          format: sarif
+          output: trivy-results.sarif
+          exit-code: "0"
+
+      - name: Upload Trivy results
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-results.sarif
+          category: container-image
+
+      # Security scanning, gate: fail the pipeline (and skip the push) if the
+      # image has a CRITICAL vulnerability that already has a fix available.
+      - name: Trivy security gate (fixable CRITICAL)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ env.SHORT_SHA }}
+          format: table
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          trivyignores: .trivyignore
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -88,11 +187,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          push: true
-          tags: |
-            ghcr.io/rthomas134/task-tracker:latest
-            ghcr.io/rthomas134/task-tracker:${{ github.sha }}
+      - name: Push image
+        run: |
+          docker push $IMAGE:$SHORT_SHA
+          docker push $IMAGE:latest
+
+      - name: Summary
+        run: |
+          {
+            echo "### Published image"
+            echo ""
+            echo "| Tag | Deploy with |"
+            echo "|---|---|"
+            echo "| \`$IMAGE:$SHORT_SHA\` | \`./scripts/deploy.sh $SHORT_SHA\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

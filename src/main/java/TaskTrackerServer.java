@@ -44,6 +44,15 @@ public class TaskTrackerServer {
     private final AtomicLong requestCounter = new AtomicLong();
     private final AppMetrics metrics = new AppMetrics();
 
+    /**
+     * Fault-injection switch for resilience testing (Final Project).
+     * HEALTH_FAIL=true makes GET /health answer 503 "DOWN" while the rest of
+     * the app keeps working, so Kubernetes readiness probes fail. Used to
+     * simulate a bad release and demonstrate that a rolling update stalls
+     * instead of replacing healthy pods, and that it can be rolled back.
+     */
+    private final boolean healthFail = Boolean.parseBoolean(System.getenv("HEALTH_FAIL"));
+
     public TaskTrackerServer(TaskStore store) {
         this.store = store;
     }
@@ -58,6 +67,10 @@ public class TaskTrackerServer {
         server.setExecutor(null); // default single-threaded executor is fine for this app
         server.start();
         LOG.config("HTTP server listening on port " + port + " with routes /, /add, /complete, /delete, /health");
+        LOG.info("Version " + AppMetrics.VERSION + " running on " + AppMetrics.INSTANCE);
+        if (healthFail) {
+            LOG.warning("HEALTH_FAIL=true: /health will report DOWN (fault injection for resilience testing)");
+        }
         return server;
     }
 
@@ -157,10 +170,10 @@ public class TaskTrackerServer {
                 exchange.sendResponseHeaders(405, -1);
                 return;
             }
-            byte[] bytes = metrics.toJson(store).getBytes(StandardCharsets.UTF_8);
+            byte[] bytes = metrics.toJson(store, !healthFail).getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().set("Content-Type", "application/json");
             exchange.getResponseHeaders().set("Cache-Control", "no-store");
-            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.sendResponseHeaders(healthFail ? 503 : 200, bytes.length);
             try (OutputStream os = exchange.getResponseBody()) {
                 os.write(bytes);
             }
@@ -289,7 +302,8 @@ public class TaskTrackerServer {
         }
         html.append("</ul>");
 
-        html.append("<p style='margin-top:24px;color:#999;font-size:12px;'>Task Tracker v1.3 (monitoring)</p>");
+        html.append("<p style='margin-top:24px;color:#999;font-size:12px;'>Task Tracker v1.4 &middot; build ").append(escapeHtml(AppMetrics.VERSION))
+                .append(" &middot; served by ").append(escapeHtml(AppMetrics.INSTANCE)).append("</p>");
         html.append("</body></html>");
         return html.toString();
     }
