@@ -154,7 +154,7 @@ jobs:
       # Security scanning, report: every finding goes to the repository's
       # Security -> Code scanning tab (SARIF), without failing the build.
       - name: Trivy scan (report to Security tab)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ env.IMAGE }}:${{ env.SHORT_SHA }}
           format: sarif
@@ -171,7 +171,7 @@ jobs:
       # Security scanning, gate: fail the pipeline (and skip the push) if the
       # image has a CRITICAL vulnerability that already has a fix available.
       - name: Trivy security gate (fixable CRITICAL)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ env.IMAGE }}:${{ env.SHORT_SHA }}
           format: table
