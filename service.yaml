@@ -3,10 +3,12 @@ kind: Service
 metadata:
   name: task-tracker-service
 spec:
-  type: NodePort
+  # LoadBalancer: Docker Desktop's multi-node (kind) Kubernetes publishes
+  # LoadBalancer services on localhost; NodePorts are not reachable there.
+  # Traffic to http://localhost:30080 is spread across all Ready pods.
+  type: LoadBalancer
   selector:
     app: task-tracker
   ports:
-    - port: 8080
+    - port: 30080
       targetPort: 8080
-      nodePort: 30080
